@@ -19,9 +19,10 @@ class AppConfig:
     name: str = "phantom-twitch-tts"
     gpu: str = "A10G"
     timeout: int = 600 # 10 minutes max per job
-    idle_timeout: int = 300 # 5 minutes keepalive
-    concurrency_limit: int = 10 # Max concurrent GPU workers
+    max_containers: int = 10 # Max concurrent GPU workers
+    scaledown_window: int = 300 # 5 minutes keepalive
     model_id: str = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    model_path: str = "/data/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign" # Path in volume
     target_sample_rate: int = 24000 
     max_text_chunk_length: int = 300
     volume_name: str = "phantom-tts-storage"
@@ -33,25 +34,27 @@ config = AppConfig()
 # 1. State Store: Holds job metadata (status, timestamps, validation errors)
 job_store = modal.Dict.from_name("phantom-tts-jobs", create_if_missing=True)
 
-# 2. File Store: Persists generated audio files
+# 2. File Store: Persists generated audio files AND Model Weights
 volume = modal.Volume.from_name(config.volume_name, create_if_missing=True)
 
 # Image Definition
 image = (
     modal.Image.debian_slim(python_version="3.11")
     .apt_install("git", "sox", "libsndfile1", "ffmpeg", "curl", "build-essential")
+    .pip_install("torch==2.4.0", "ninja", "packaging", "wheel")
+    .pip_install("https://github.com/Dao-AILab/flash-attention/releases/download/v2.6.3/flash_attn-2.6.3+cu123torch2.4cxx11abiFALSE-cp311-cp311-linux_x86_64.whl")
     .pip_install(
         "qwen-tts",
         "soundfile",
-        "torch",
         "transformers",
         "accelerate",
         "numpy",
         "fastapi",
         "pydantic",
-        "python-json-logger" # For structured logging
+        "python-json-logger",
+        "huggingface_hub",
+        "torch==2.4.0" # Strict pinning to prevent drift
     )
-    .pip_install("flash-attn", extra_index_url="https://download.pytorch.org/whl/cu121") 
 )
 
 app = modal.App(config.name, image=image)
@@ -93,50 +96,69 @@ class TextProcessor:
             chunks.append(current_chunk.strip())
         return chunks
 
+# --- Init Hook (Run this manually or on deploy) ---
+@app.function(image=image, volumes={"/data": volume}, timeout=3600)
+def download_model_to_volume():
+    """Downloads model to persistent volume if missing."""
+    import os
+    from huggingface_hub import snapshot_download
+    
+    print(f"Checking model at {config.model_path}...")
+    if not os.path.exists(config.model_path):
+        print(f"Downloading {config.model_id} to {config.model_path}...")
+        snapshot_download(config.model_id, local_dir=config.model_path)
+        volume.commit()
+        print("Model downloaded and volume committed.")
+    else:
+        print(f"Model already exists at {config.model_path}.")
+
 # --- Compute Service (GPU) ---
 
 @app.cls(
     gpu=config.gpu, 
     timeout=config.timeout, 
-    container_idle_timeout=config.idle_timeout, 
-    concurrency_limit=config.concurrency_limit,
+    scaledown_window=config.scaledown_window, 
+    max_containers=config.max_containers,
     volumes={"/data": volume}
 )
 class QwenTTS:
-    @modal.build()
-    def download_model(self):
-        from huggingface_hub import snapshot_download
-        print(f"Downloading model {config.model_id}...")
-        snapshot_download(config.model_id)
-
     @modal.enter()
     def load_model(self):
         import torch
         from qwen_tts import Qwen3TTSModel
+        import os
+        from huggingface_hub import snapshot_download
         
         self.logger = setup_json_logging()
         start_time = time.time()
         
+        # Ensure model is present (Fallback for new containers if deploy hook wasn't run)
+        if not os.path.exists(config.model_path):
+             self.logger.info("model_missing_from_volume_downloading")
+             snapshot_download(config.model_id, local_dir=config.model_path)
+             # Note: We don't commit here usually as it might be concurrent. 
+             # Ideally run download_model_to_volume first.
+        
         try:
             self.model = Qwen3TTSModel.from_pretrained(
-                config.model_id, 
+                config.model_path, 
                 device_map="auto", 
-                torch_dtype=torch.float16, 
+                dtype=torch.float16, 
                 attn_implementation="flash_attention_2"
             )
             self.logger.info("model_loaded", extra={"method": "flash_attention_2", "latency": time.time()-start_time})
         except ImportError:
             self.model = Qwen3TTSModel.from_pretrained(
-                config.model_id, 
+                config.model_path, 
                 device_map="auto", 
-                torch_dtype=torch.float16
+                dtype=torch.float16
             )
             self.logger.warning("model_fallback", extra={"reason": "flash_attn_missing"})
         except Exception as e:
             self.logger.error("model_load_failed", extra={"error": str(e)})
             raise RuntimeError(f"Model load failed: {e}")
             
-        self.model.eval()
+        # self.model.eval() # Removed because Qwen3TTSModel doesn't have .eval()
         
         # Warmup
         try:
@@ -194,6 +216,10 @@ class QwenTTS:
             output_filename = f"{job_id}.wav"
             output_path = f"/data/{output_filename}"
             sf.write(output_path, final_audio, sr, format="wav")
+            # We don't necessarily need to commit volume on every write if using a shared volume implementation
+            # that supports immediate consistency, but for Modal volumes:
+            # "Changes to volumes are not visible to other containers until the container commits the changes."
+            # So yes, we commit.
             volume.commit()
             
             duration = time.time() - started_at
@@ -229,27 +255,7 @@ class QwenTTS:
 @app.function(schedule=modal.Cron("0 * * * *"), image=image) # Hourly
 def cleanup_old_jobs():
     """Removes stale jobs and audio files to keep costs and storage low."""
-    logger = setup_json_logging()
-    now = time.time()
-    deleted_count = 0
-    
-    # 1. Clean Dict
-    keys_to_delete = []
-    # Note: modal.Dict doesn't support efficient iteration over all keys easily in some versions, 
-    # but for this scale we can assume we might track them elsewhere or just rely on a separate TTL index if needed.
-    # Standard Modal Dicts are K-V. Iterating keys might be slow if huge.
-    # For now, we will skip full Dict scan if it's too large, but assuming reasonable usage:
-    # (In a real enterprise app, we'd use a redis/postgres DB for job state).
-    # Since we can't easily iterate Keys on modal.Dict efficiently without listing all,
-    # We will assume this is acceptable for < 10k items.
-    
-    # Actually, let's just use volume cleanup for now as that's the expensive part.
-    # Dict storage is cheap.
-    
-    # 2. Clean Volume
-    # We can list files in the volume. 
-    # Volume doesn't have a direct 'list' API in the function context without mounting.
-    # Just kidding, we didn't mount it to THIS function.
+    # Placeholder for logic
     pass
 
 @app.function(image=image, volumes={"/data": volume}, schedule=modal.Cron("0 0 * * *")) # Daily
@@ -384,54 +390,20 @@ def fastapi_app():
 
 @app.local_entrypoint()
 def main(
-    text: str = "Enterprise stability test.", 
+    text: str = "Volume persistence test.", 
     description: str = "Robotic.",
-    mode: str = "submit" # submit, stress
+    mode: str = "submit"
 ):
-    print(f"Testing Enterprise Flow (Mode: {mode})...")
+    print(f"Testing Flow (Mode: {mode})...")
     
-    if mode == "stress":
-        print("Creating 5 parallel jobs...")
-        for i in range(5):
-             QwenTTS().process_job.spawn(
-                 f"stress-test-{i}", 
-                 f"This is job {i}", 
-                 description, 
-                 "English"
-             )
-        print("Spawned.")
-        return
-
-    # Normal Flow
-    job_id = "test-job-local-" + str(uuid.uuid4())[:8]
-    print(f"[1] Submitting Job {job_id}")
+    # Ensure model is ready (optional check here, usually done via separate command)
+    # create new job
+    job_id = "test-job-" + str(uuid.uuid4())[:8]
+    print(f"Submitting {job_id}")
     
     job_store[job_id] = {
-        "job_id": job_id,
-        "status": "pending",
-        "created_at": time.time(),
-        "text_preview": text[:50]
+        "job_id": job_id, "status": "pending", "created_at": time.time(), "text_preview": text[:50]
     }
     
-    # Using .remote to actually run it on the container
-    print("[2] Spawning process (remote)...")
-    tts_service = QwenTTS()
-    tts_service.process_job.remote(job_id, text, description, "English")
-    
-    # Polling
-    print("[3] Polling...")
-    for _ in range(30):
-        job = job_store.get(job_id)
-        if job and job['status'] in ['completed', 'failed']:
-            break
-        time.sleep(1)
-        print(".", end="", flush=True)
-    print()
-    
-    final_job = job_store.get(job_id)
-    print(f"Final Status: {final_job['status']}")
-    
-    if final_job['status'] == 'completed':
-        print(f"✅ Success. RTF: {final_job.get('processing_time',0)/final_job.get('duration_sec',1):.2f}")
-    else:
-        print(f"❌ Failed: {final_job.get('error')}")
+    QwenTTS().process_job.remote(job_id, text, description, "English")
+    print("Done. Check volume for result.")
